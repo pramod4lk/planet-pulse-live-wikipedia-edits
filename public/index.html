@@ -1,0 +1,469 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Planet Pulse | Live Wikipedia Edits</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script type="importmap">
+    {
+      "imports": {
+        "react": "https://esm.sh/react@18.3.1",
+        "react/jsx-runtime": "https://esm.sh/react@18.3.1/jsx-runtime",
+        "react-dom": "https://esm.sh/react-dom@18.3.1",
+        "react-dom/client": "https://esm.sh/react-dom@18.3.1/client",
+        "framer-motion": "https://esm.sh/framer-motion@11.3.2?external=react,react-dom",
+        "lucide-react": "https://esm.sh/lucide-react@0.424.0?external=react,react-dom"
+      }
+    }
+    </script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Inter:wght@400;500;600;700&display=swap');
+        
+        :root {
+            --accent: #3b82f6; /* Blue-500 */
+        }
+        
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: #050505;
+            background-image: radial-gradient(circle at 50% 50%, #111 1px, transparent 1px);
+            background-size: 40px 40px;
+            color: #e5e5e5;
+            overflow: hidden; /* Main window doesn't scroll */
+        }
+        
+        .glow {
+            text-shadow: 0 0 10px rgba(59, 130, 246, 0.5);
+        }
+
+        .bar-glow {
+            box-shadow: 0 0 15px rgba(59, 130, 246, 0.2);
+        }
+
+        .edit-row {
+            transition: all 0.5s ease-out;
+        }
+
+        /* Custom scrollbar for the stream */
+        .custom-scrollbar::-webkit-scrollbar {
+            width: 4px;
+        }
+        .custom-scrollbar::-webkit-scrollbar-track {
+            background: transparent;
+        }
+        .custom-scrollbar::-webkit-scrollbar-thumb {
+            background: #222;
+            border-radius: 2px;
+        }
+        .custom-scrollbar::-webkit-scrollbar-thumb:hover {
+            background: #333;
+        }
+
+        .fade-mask {
+            mask-image: linear-gradient(to bottom, black 80%, transparent 100%);
+        }
+    </style>
+</head>
+<body>
+    <div id="root"></div>
+
+    <script type="text/babel" data-type="module">
+        import React, { useState, useEffect, useRef, useMemo } from 'react';
+        import { createRoot } from 'react-dom/client';
+        import { motion, AnimatePresence } from 'framer-motion';
+        import { Activity, Users, Globe, Bot, User, Volume2, VolumeX, ExternalLink, Zap } from 'lucide-react';
+
+        // --- Constants & Config ---
+        const STREAM_URL = 'https://stream.wikimedia.org/v2/stream/recentchange';
+        const RENDER_THROTTLE_MS = 83; // ~12 events per second
+        const STATS_ROLLING_WINDOW_MS = 10000; // 10s for EPS
+        const RACE_ROLLING_WINDOW_MS = 60000; // 60s for language race
+        const MAX_STREAM_ITEMS = 20;
+
+        // --- Audio Controller ---
+        class WikiAudio {
+            constructor() {
+                this.ctx = null;
+                this.lastPlayedAt = 0;
+                this.minInterval = 250; // 4 tones per second max
+            }
+
+            init() {
+                if (!this.ctx) {
+                    this.ctx = new (window.AudioContext || window.webkitAudioContext)();
+                }
+            }
+
+            play(delta) {
+                if (!this.ctx || this.ctx.state === 'suspended') return;
+                
+                const now = Date.now();
+                if (now - this.lastPlayedAt < this.minInterval) return;
+                this.lastPlayedAt = now;
+
+                const osc = this.ctx.createOscillator();
+                const gain = this.ctx.createGain();
+
+                osc.type = 'sine';
+                
+                // Pitch mapped inversely to absolute byte delta
+                // Small edits (e.g. 1-10 bytes) -> High pitch (~800Hz)
+                // Large edits (e.g. 1000+ bytes) -> Low pitch (~200Hz)
+                const absDelta = Math.abs(delta);
+                const freq = Math.max(200, Math.min(1000, 800 - Math.log10(absDelta + 1) * 200));
+                
+                osc.frequency.setValueAtTime(freq, this.ctx.currentTime);
+                
+                gain.gain.setValueAtTime(0.05, this.ctx.currentTime);
+                gain.gain.exponentialRampToValueAtTime(0.001, this.ctx.currentTime + 0.1);
+
+                osc.connect(gain);
+                gain.connect(this.ctx.destination);
+
+                osc.start();
+                osc.stop(this.ctx.currentTime + 0.1);
+            }
+        }
+
+        const audio = new WikiAudio();
+
+        // --- Main App Component ---
+        function PlanetPulse() {
+            const [edits, setEdits] = useState([]);
+            const [stats, setStats] = useState({
+                total: 0,
+                eps: 0,
+                uniqueLangs: new Set(),
+                bots: 0,
+                humans: 0
+            });
+            const [langCounts, setLangCounts] = useState({});
+            const [isAudioEnabled, setIsAudioEnabled] = useState(false);
+            const [status, setStatus] = useState('connecting'); // connecting, live, reconnecting
+
+            const eventBuffer = useRef([]);
+            const rollingEditsForEPS = useRef([]);
+            const rollingEditsForRace = useRef([]);
+            const langEditHistory = useRef([]); // Array of { lang, timestamp }
+
+            useEffect(() => {
+                let eventSource;
+                let throttleInterval;
+                let statsInterval;
+
+                const connect = () => {
+                    setStatus('connecting');
+                    eventSource = new EventSource(STREAM_URL);
+
+                    eventSource.onopen = () => {
+                        setStatus('live');
+                    };
+
+                    eventSource.onmessage = (event) => {
+                        const data = JSON.parse(event.data);
+                        
+                        // Filter
+                        if (
+                            data.type === 'edit' &&
+                            data.namespace === 0 &&
+                            data.server_name.endsWith('wikipedia.org')
+                        ) {
+                            eventBuffer.current.push(data);
+                        }
+                    };
+
+                    eventSource.onerror = (err) => {
+                        console.error('SSE Error:', err);
+                        setStatus('reconnecting');
+                        eventSource.close();
+                        setTimeout(connect, 3000); // Simple backoff
+                    };
+                };
+
+                connect();
+
+                // DRAIN BUFFER
+                throttleInterval = setInterval(() => {
+                    if (eventBuffer.current.length > 0) {
+                        const nextEvent = eventBuffer.current.shift();
+                        processEvent(nextEvent);
+                    }
+                }, RENDER_THROTTLE_MS);
+
+                // UPDATE ROLLING STATS
+                statsInterval = setInterval(() => {
+                    const now = Date.now();
+                    
+                    // Update EPS (10s)
+                    rollingEditsForEPS.current = rollingEditsForEPS.current.filter(ts => now - ts < STATS_ROLLING_WINDOW_MS);
+                    const currentEPS = (rollingEditsForEPS.current.length / (STATS_ROLLING_WINDOW_MS / 1000)).toFixed(1);
+
+                    // Update Language Race (60s)
+                    langEditHistory.current = langEditHistory.current.filter(item => now - item.timestamp < RACE_ROLLING_WINDOW_MS);
+                    
+                    const counts = {};
+                    langEditHistory.current.forEach(item => {
+                        counts[item.lang] = (counts[item.lang] || 0) + 1;
+                    });
+
+                    setStats(prev => ({
+                        ...prev,
+                        eps: currentEPS
+                    }));
+                    setLangCounts(counts);
+                }, 1000);
+
+                return () => {
+                    if (eventSource) eventSource.close();
+                    clearInterval(throttleInterval);
+                    clearInterval(statsInterval);
+                };
+            }, []);
+
+            const processEvent = (data) => {
+                const now = Date.now();
+                const lang = data.server_name.split('.')[0];
+                const delta = data.length.new - data.length.old;
+
+                // Update Stream
+                setEdits(prev => {
+                    const newItem = {
+                        id: data.meta.id || Math.random().toString(36).substr(2, 9),
+                        title: data.title,
+                        user: data.user,
+                        lang: lang,
+                        delta: delta,
+                        uri: data.meta.uri,
+                        bot: data.bot,
+                        timestamp: now
+                    };
+                    return [newItem, ...prev].slice(0, MAX_STREAM_ITEMS);
+                });
+
+                // Update Stats
+                rollingEditsForEPS.current.push(now);
+                langEditHistory.current.push({ lang, timestamp: now });
+
+                setStats(prev => {
+                    const newLangs = new Set(prev.uniqueLangs);
+                    newLangs.add(lang);
+                    return {
+                        ...prev,
+                        total: prev.total + 1,
+                        uniqueLangs: newLangs,
+                        bots: data.bot ? prev.bots + 1 : prev.bots,
+                        humans: !data.bot ? prev.humans + 1 : prev.humans
+                    };
+                });
+
+                // Audio
+                if (isAudioEnabled) {
+                    audio.play(delta);
+                }
+            };
+
+            const toggleAudio = () => {
+                if (!isAudioEnabled) audio.init();
+                setIsAudioEnabled(!isAudioEnabled);
+            };
+
+            const sortedLangs = useMemo(() => {
+                return Object.entries(langCounts)
+                    .sort(([, a], [, b]) => b - a)
+                    .slice(0, 10);
+            }, [langCounts]);
+
+            const botPercentage = useMemo(() => {
+                const total = stats.bots + stats.humans;
+                return total === 0 ? 50 : (stats.bots / total) * 100;
+            }, [stats.bots, stats.humans]);
+
+            return (
+                <div className="flex flex-col h-screen p-6 md:p-10 max-w-[1600px] mx-auto">
+                    {/* Header */}
+                    <header className="flex flex-col md:flex-row justify-between items-start md:items-center mb-12 gap-6">
+                        <div className="flex flex-col">
+                            <h1 className="text-3xl font-bold tracking-tighter flex items-center gap-3 glow">
+                                <Zap className="text-blue-500 fill-blue-500" />
+                                Planet Pulse
+                            </h1>
+                            <div className="flex items-center gap-2 mt-2">
+                                <div className={`w-2 h-2 rounded-full ${status === 'live' ? 'bg-green-500 animate-pulse' : (status === 'connecting' ? 'bg-blue-500' : 'bg-red-500 animate-pulse')}`} />
+                                <span className="text-xs uppercase tracking-widest text-neutral-500 font-medium">
+                                    {status === 'live' ? 'Live Stream' : (status === 'connecting' ? 'Establishing Connection...' : 'Reconnecting...')}
+                                </span>
+                            </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-8 md:gap-12">
+                            <StatItem icon={<Activity size={18} />} label="Session Edits" value={stats.total.toLocaleString()} />
+                            <StatItem icon={<Zap size={18} />} label="Edits / Sec" value={stats.eps} />
+                            <StatItem icon={<Globe size={18} />} label="Languages" value={stats.uniqueLangs.size} />
+                            
+                            <div className="flex flex-col min-w-[150px]">
+                                <div className="flex justify-between text-[10px] uppercase tracking-wider text-neutral-500 font-bold mb-1">
+                                    <span>Humans</span>
+                                    <span>Bots</span>
+                                </div>
+                                <div className="h-1.5 w-full bg-neutral-900 rounded-full overflow-hidden flex">
+                                    <div 
+                                        className="h-full bg-blue-500 transition-all duration-1000" 
+                                        style={{ width: `${100 - botPercentage}%` }}
+                                    />
+                                    <div 
+                                        className="h-full bg-neutral-700 transition-all duration-1000" 
+                                        style={{ width: `${botPercentage}%` }}
+                                    />
+                                </div>
+                            </div>
+
+                            <button 
+                                onClick={toggleAudio}
+                                className={`p-3 rounded-full transition-all ${isAudioEnabled ? 'bg-blue-500/10 text-blue-500' : 'bg-neutral-900 text-neutral-500 hover:text-neutral-300'}`}
+                            >
+                                {isAudioEnabled ? <Volume2 size={20} /> : <VolumeX size={20} />}
+                            </button>
+                        </div>
+                    </header>
+
+                    {/* Main Content */}
+                    <main className="flex-1 flex flex-col md:flex-row gap-12 overflow-hidden">
+                        {/* Live Stream (Left) */}
+                        <section className="flex-[3] flex flex-col min-w-0">
+                            <h2 className="text-sm font-bold uppercase tracking-[0.2em] text-neutral-600 mb-6 flex items-center gap-2">
+                                <Activity size={14} /> Global Activity
+                            </h2>
+                            <div className="flex-1 relative overflow-hidden fade-mask custom-scrollbar overflow-y-auto">
+                                <div className="space-y-1">
+                                    <AnimatePresence initial={false}>
+                                        {edits.map((edit) => (
+                                            <EditRow key={edit.id} edit={edit} />
+                                        ))}
+                                    </AnimatePresence>
+                                    {edits.length === 0 && (
+                                        <div className="text-neutral-600 italic text-sm py-4 animate-pulse">
+                                            Waiting for data firehose...
+                                        </div>
+                                    )}
+                                </div>
+                            </div>
+                        </section>
+
+                        {/* Language Race (Right) */}
+                        <section className="flex-[2] flex flex-col min-w-0">
+                            <h2 className="text-sm font-bold uppercase tracking-[0.2em] text-neutral-600 mb-6 flex items-center gap-2">
+                                <Globe size={14} /> Language Race (60s)
+                            </h2>
+                            <div className="flex-1 relative overflow-hidden">
+                                <div className="space-y-4">
+                                    <AnimatePresence mode="popLayout">
+                                        {sortedLangs.map(([lang, count], index) => (
+                                            <motion.div
+                                                key={lang}
+                                                layout
+                                                initial={{ opacity: 0, x: 20 }}
+                                                animate={{ opacity: 1, x: 0 }}
+                                                exit={{ opacity: 0, x: -20 }}
+                                                transition={{ type: 'spring', stiffness: 300, damping: 30 }}
+                                                className="flex items-center gap-4"
+                                            >
+                                                <div className="w-8 text-xs font-bold text-neutral-700 mono">
+                                                    {index + 1}
+                                                </div>
+                                                <div className="w-8 text-sm font-bold text-neutral-300 uppercase">
+                                                    {lang}
+                                                </div>
+                                                <div className="flex-1 h-2 bg-neutral-900 rounded-full overflow-hidden bar-glow">
+                                                    <motion.div
+                                                        className="h-full bg-blue-500"
+                                                        initial={{ width: 0 }}
+                                                        animate={{ width: `${(count / sortedLangs[0][1]) * 100}%` }}
+                                                        transition={{ duration: 0.5 }}
+                                                    />
+                                                </div>
+                                                <div className="w-12 text-right text-xs font-bold text-neutral-500 mono">
+                                                    {count}
+                                                </div>
+                                            </motion.div>
+                                        ))}
+                                    </AnimatePresence>
+                                </div>
+                            </div>
+                        </section>
+                    </main>
+
+                    {/* Footer / Info */}
+                    <footer className="mt-12 pt-6 border-t border-neutral-900 flex justify-between items-center text-[10px] uppercase tracking-widest text-neutral-700 font-bold">
+                        <div>&copy; 2026 Planet Pulse</div>
+                        <div className="flex gap-6">
+                            <span>Wikimedia EventStreams</span>
+                            <a href="https://github.com" className="hover:text-blue-500 transition-colors">Source</a>
+                        </div>
+                    </footer>
+                </div>
+            );
+        }
+
+        function StatItem({ icon, label, value }) {
+            return (
+                <div className="flex flex-col">
+                    <span className="text-[10px] uppercase tracking-wider text-neutral-500 font-bold mb-1 flex items-center gap-1.5">
+                        {icon} {label}
+                    </span>
+                    <span className="text-xl md:text-2xl font-bold text-neutral-200 mono">
+                        {value}
+                    </span>
+                </div>
+            );
+        }
+
+        function EditRow({ edit }) {
+            const isIP = /^(?:[0-9]{1,3}\.){3}[0-9]{1,3}$/.test(edit.user) || edit.user.includes(':');
+            const deltaColor = edit.delta >= 0 ? 'text-green-500' : 'text-red-500';
+            const deltaPrefix = edit.delta >= 0 ? '+' : '';
+
+            return (
+                <motion.div
+                    layout
+                    initial={{ opacity: 0, y: -20, scale: 0.98 }}
+                    animate={{ opacity: 1, y: 0, scale: 1 }}
+                    exit={{ opacity: 0, scale: 0.95 }}
+                    transition={{ duration: 0.2 }}
+                    className="group flex items-center gap-4 py-2 px-3 hover:bg-neutral-900/50 rounded-lg cursor-pointer transition-colors border border-transparent hover:border-neutral-900"
+                    onClick={() => window.open(edit.uri, '_blank')}
+                >
+                    <div className="w-8 h-5 flex items-center justify-center rounded bg-neutral-900 text-[10px] font-bold text-neutral-500 uppercase border border-neutral-800 shrink-0">
+                        {edit.lang}
+                    </div>
+                    
+                    <div className="flex-1 min-w-0 flex flex-col">
+                        <div className="text-sm font-semibold text-neutral-300 truncate group-hover:text-blue-400 transition-colors">
+                            {edit.title}
+                        </div>
+                        <div className="flex items-center gap-2 mt-0.5">
+                            <span className={`flex items-center gap-1 text-[11px] ${isIP ? 'text-neutral-600 font-mono italic' : 'text-neutral-500'}`}>
+                                {edit.bot ? <Bot size={10} /> : <User size={10} />}
+                                {edit.user}
+                            </span>
+                        </div>
+                    </div>
+
+                    <div className={`text-xs font-bold mono ${deltaColor} shrink-0 w-16 text-right`}>
+                        {deltaPrefix}{edit.delta.toLocaleString()}
+                    </div>
+                    
+                    <div className="text-neutral-700 opacity-0 group-hover:opacity-100 transition-opacity">
+                        <ExternalLink size={12} />
+                    </div>
+                </motion.div>
+            );
+        }
+
+        const container = document.getElementById('root');
+        const root = createRoot(container);
+        root.render(<PlanetPulse />);
+    </script>
+</body>
+</html>
